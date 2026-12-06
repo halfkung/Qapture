@@ -1,8 +1,51 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauri::{AppHandle, Manager, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 
 use crate::session::{self, Phase, Sessions};
+
+pub fn hide_for_capture(app: &AppHandle) -> Result<Option<WebviewWindow>, String> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(None);
+    };
+    if !window.is_visible().map_err(|error| error.to_string())?
+        || window.is_minimized().map_err(|error| error.to_string())?
+    {
+        return Ok(None);
+    }
+    hide_capture_window(&window)?;
+    Ok(Some(window))
+}
+
+pub fn hide_capture_window(window: &WebviewWindow) -> Result<(), String> {
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    let disabled = 1_i32;
+    // A hidden HWND can still appear in BitBlt while DWM animates it out.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd.0 as _,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&disabled as *const i32).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+    if result < 0 {
+        return Err(format!(
+            "Could not disable window transitions (HRESULT {result:#x})."
+        ));
+    }
+    window.hide().map_err(|error| error.to_string())?;
+    // The visibility query runs after the queued hide on the window thread.
+    match window.is_visible() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("The Qapture window is still visible.".into()),
+        Err(error) => {
+            let _ = window.show();
+            Err(error.to_string())
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct HistoryRequest(AtomicBool);

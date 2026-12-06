@@ -3,7 +3,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::{
     diagnostics::{Diagnostics, Report, milliseconds},
     editor,
     native::{clipboard, overlay, screen},
+    storage::Storage,
 };
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -24,13 +25,6 @@ pub enum Mode {
     Full,
     Window,
     History,
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CaptureOptions {
-    pub adjust: bool,
-    pub delay_seconds: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -61,8 +55,12 @@ impl Sessions {
     }
 
     fn acquire(&self) -> Result<(), String> {
+        self.acquire_from(Phase::Idle)
+    }
+
+    fn acquire_from(&self, expected: Phase) -> Result<(), String> {
         let mut phase = self.phase.lock().unwrap();
-        if *phase != Phase::Idle {
+        if *phase != expected {
             return Err(BUSY.into());
         }
         self.cancelled.store(false, Ordering::Release);
@@ -85,7 +83,7 @@ impl Sessions {
         &self,
         app: &AppHandle,
         image: editor::Image,
-        document: Option<serde_json::Value>,
+        document: Option<crate::storage::ProjectHeader>,
     ) -> Result<(), String> {
         self.acquire()?;
         *self.phase.lock().unwrap() = Phase::Editing;
@@ -139,7 +137,7 @@ pub fn notify(app: &AppHandle) {
 }
 
 pub fn start_background(app: &AppHandle, mode: Mode, settle_desktop: bool) {
-    if let Err(message) = start(app, mode, false, settle_desktop, CaptureOptions::default())
+    if let Err(message) = start(app, mode, settle_desktop)
         && message != BUSY
     {
         app.state::<Diagnostics>().record(Report {
@@ -152,32 +150,23 @@ pub fn start_background(app: &AppHandle, mode: Mode, settle_desktop: bool) {
     }
 }
 
-pub fn start(
-    app: &AppHandle,
-    mode: Mode,
-    hide_dashboard: bool,
-    settle_desktop: bool,
-    options: CaptureOptions,
-) -> Result<(), String> {
+pub fn start(app: &AppHandle, mode: Mode, settle_desktop: bool) -> Result<(), String> {
     if mode == Mode::History {
         dashboard::request_history(app);
         return Ok(());
     }
-    if options.delay_seconds > 10 {
-        return Err("Capture delay must be between 0 and 10 seconds.".into());
-    }
     let started = Instant::now();
-    let dashboard = hide_dashboard
-        .then(|| app.get_webview_window("main"))
-        .flatten();
+    let adjust = mode == Mode::Region && app.state::<Storage>().preferences().adjust_region;
     let sessions = app.state::<Sessions>();
     sessions.acquire()?;
-    if let Some(window) = &dashboard
-        && let Err(error) = window.hide()
-    {
-        sessions.release();
-        return Err(format!("Could not hide Qapture before capture ({error})."));
-    }
+    let dashboard = match dashboard::hide_for_capture(app) {
+        Ok(window) => window,
+        Err(error) => {
+            sessions.release();
+            return Err(format!("Could not hide Qapture before capture ({error})."));
+        }
+    };
+    let settle_desktop = settle_desktop || dashboard.is_some();
     let worker_dashboard = dashboard.clone();
     let app_worker = app.clone();
     let thread = std::thread::Builder::new()
@@ -192,24 +181,13 @@ pub fn start(
                 clipboard_ms: None,
                 message: "Capture cancelled.".into(),
             };
-            let deadline = Instant::now() + Duration::from_secs(options.delay_seconds.into());
-            while Instant::now() < deadline && !sessions.cancelled.load(Ordering::Acquire) {
-                std::thread::sleep(
-                    Duration::from_millis(20)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
-            }
             match run(
                 &app_worker,
                 &sessions,
                 mode,
                 settle_desktop,
-                if options.delay_seconds == 0 {
-                    started
-                } else {
-                    Instant::now()
-                },
-                options.adjust,
+                started,
+                adjust,
                 &mut report,
             ) {
                 Ok(Outcome::Edited(image)) => {
@@ -257,6 +235,50 @@ pub fn start(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn capture_layer(app: AppHandle) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let sessions = app.state::<Sessions>();
+        let window = app
+            .get_webview_window("editor")
+            .ok_or("The editor is closed.")?;
+        sessions.acquire_from(Phase::Editing)?;
+        let result = dashboard::hide_capture_window(&window).and_then(|()| {
+            let adjust = app.state::<Storage>().preferences().adjust_region;
+            let mut report = Report {
+                outcome: "layer",
+                message: String::new(),
+                overlay_ms: None,
+                clipboard_ms: None,
+            };
+            match run(
+                &app,
+                &sessions,
+                Mode::Region,
+                true,
+                Instant::now(),
+                adjust,
+                &mut report,
+            )? {
+                Outcome::Edited(image) => Ok(image.into_packet().2),
+                Outcome::Cancelled => Ok(Vec::new()),
+                Outcome::Copied => unreachable!(),
+            }
+        });
+        if app.get_webview_window("editor").is_some() {
+            *sessions.phase.lock().unwrap() = Phase::Editing;
+            window.show().map_err(|err| err.to_string())?;
+            let _ = window.set_focus();
+        } else {
+            sessions.release();
+        }
+        notify(&app);
+        result.map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 enum Outcome {
     Cancelled,
     Copied,
@@ -274,7 +296,12 @@ fn run(
 ) -> Result<Outcome, String> {
     let _dpi = screen::PhysicalDpi::enter()?;
     if settle_desktop {
-        unsafe { DwmFlush() };
+        let result = unsafe { DwmFlush() };
+        if result < 0 {
+            return Err(format!(
+                "Windows could not finish updating the desktop (HRESULT {result:#x})."
+            ));
+        }
     }
     if sessions.cancelled.load(Ordering::Acquire) {
         return Ok(Outcome::Cancelled);
@@ -345,6 +372,23 @@ mod tests {
         assert!(sessions.advance(Phase::Exporting));
         sessions.cancel();
         assert!(!sessions.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn extra_region_starts_only_in_an_editor_and_resets_cancellation() {
+        let sessions = Sessions::new();
+        assert!(sessions.acquire_from(Phase::Editing).is_err());
+        sessions.acquire().unwrap();
+        assert!(sessions.advance(Phase::Selecting));
+        assert!(sessions.advance(Phase::Editing));
+        sessions.acquire_from(Phase::Editing).unwrap();
+        assert!(sessions.acquire_from(Phase::Editing).is_err());
+        sessions.cancel();
+        assert!(!sessions.advance(Phase::Selecting));
+        *sessions.phase.lock().unwrap() = Phase::Editing;
+        sessions.acquire_from(Phase::Editing).unwrap();
+        assert!(sessions.advance(Phase::Selecting));
+        assert!(sessions.advance(Phase::Editing));
     }
 
     #[test]

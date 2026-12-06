@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { commit, emptyHistory, redo, restoreDocument, undo } from './editor-document'
+import { applyTextEdit, commit, emptyHistory, redo, restoreDocument, undo } from './editor-document'
 import { boundsOf, resize, translate, type Mark } from './markup'
 
 const mark: Mark = {
@@ -8,6 +8,16 @@ const mark: Mark = {
 }
 
 describe('non-destructive editor commands', () => {
+  it('commits inline text in one undo step and discards empty boxes', () => {
+    const initial = emptyHistory.current
+    expect(applyTextEdit(initial, mark, '  \n', true)).toBe(initial)
+    const created = commit(emptyHistory, applyTextEdit(initial, mark, mark.text!, true))
+    const adjusted = commit(created, applyTextEdit(created.current, mark, 'แก้ไข\nQapture', false))
+    expect(adjusted.current.marks[0]).toEqual({ ...mark, text: 'แก้ไข\nQapture' })
+    expect(undo(adjusted).current).toBe(created.current)
+    expect(undo(created).current).toBe(initial)
+    expect(applyTextEdit(adjusted.current, mark, '', false).marks).toEqual([])
+  })
   it('preserves Unicode, move and resize across undo and redo', () => {
     const initial = commit(emptyHistory, { marks: [mark] })
     const placed = resize(translate(mark, 15, 20), { x: 100, y: 110 })
@@ -32,5 +42,12 @@ describe('non-destructive editor commands', () => {
     expect(restoreDocument({ marks: [mark] }, image).marks[0].text).toBe(mark.text)
     expect(() => restoreDocument({ marks: [{ ...mark, color: 'transparent' }] }, image)).toThrow('invalid annotations')
     expect(() => restoreDocument({ marks: [mark], crop: { x: 99, y: 0, width: 2, height: 50 } }, image)).toThrow('invalid annotations')
+  })
+
+  it('restores hand and typing cursors alongside existing cursor styles', () => {
+    for (const pointerStyle of ['arrow', 'click', 'hand', 'ibeam'] as const) {
+      const pointer: Mark = { id: pointerStyle, tool: 'pointer', points: [{ x: 10, y: 15 }], color: '#ffffff', width: 30, opacity: 1, pointerStyle }
+      expect(restoreDocument({ marks: [pointer] }, { width: 100, height: 100 }).marks[0]).toEqual(pointer)
+    }
   })
 })

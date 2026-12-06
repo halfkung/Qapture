@@ -1,4 +1,10 @@
-use std::{ffi::OsString, fs, os::windows::ffi::OsStringExt, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{self, Write},
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     native::wide,
@@ -17,8 +23,8 @@ use windows::{
         },
         UI::Shell::{
             Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-            FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
-            SIGDN_FILESYSPATH,
+            FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog,
+            IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
         },
     },
     core::{HRESULT, PCWSTR},
@@ -61,7 +67,7 @@ pub async fn save_edited_image(
     let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
     let dialog = std::thread::Builder::new()
         .name("qapture-save-dialog".into())
-        .spawn(move || save_path(owner, format, &preferences))
+        .spawn(move || with_dialog_thread(|| pick_path(owner, &format, &preferences)))
         .map_err(|error| error.to_string())?;
     let Some(path) = dialog
         .join()
@@ -82,7 +88,8 @@ pub async fn save_edited_image(
             format.extension
         ));
     }
-    fs::write(path, bytes).map_err(|error| format!("Could not save the image. {error}"))?;
+    write_image(&path, true, |file| file.write_all(bytes))
+        .map_err(|error| format!("Could not save the image. {error}"))?;
     Ok(true)
 }
 
@@ -107,28 +114,35 @@ pub async fn save_to_export_folder(
 }
 
 fn write_to_folder(preferences: &Preferences, request: Request<'_>) -> Result<(), String> {
-    use std::io::Write;
     if preferences.directory.is_empty() {
-        return Err("Set an export folder in History or use Save as.".into());
+        return Err("Set an export folder in Settings or use Save as.".into());
     }
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("The encoded image is missing.".into());
     };
     let format = format(bytes)?;
     let path = PathBuf::from(&preferences.directory).join(filename(&format, preferences));
-    let pending = path.with_extension("tmp");
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&pending)
-        .map_err(|error| format!("Could not open the export folder. {error}"))?;
-    let result = file.write_all(bytes);
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&pending, &path));
-    if result.is_err() {
-        let _ = fs::remove_file(pending);
+    write_image(&path, false, |file| file.write_all(bytes))
+        .map_err(|error| format!("Could not save the image. {error}"))
+}
+
+fn write_image(
+    path: &Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing export folder"))?;
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+    write(pending.as_file_mut())?;
+    pending.as_file().sync_all()?;
+    if overwrite {
+        pending.persist(path)?;
+    } else {
+        pending.persist_noclobber(path)?;
     }
-    result.map_err(|error| format!("Could not save the image. {error}"))
+    Ok(())
 }
 
 fn filename(format: &Format, preferences: &Preferences) -> String {
@@ -140,18 +154,43 @@ fn filename(format: &Format, preferences: &Preferences) -> String {
     )
 }
 
-fn save_path(
-    owner: isize,
-    format: Format,
-    preferences: &Preferences,
+fn with_dialog_thread(
+    select: impl FnOnce() -> windows::core::Result<Option<PathBuf>>,
 ) -> Result<Option<PathBuf>, String> {
     let pick = || -> windows::core::Result<Option<PathBuf>> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-        let selected = pick_path(owner, &format, preferences);
+        let selected = select();
         unsafe { CoUninitialize() };
         selected
     };
-    pick().map_err(|error| format!("Windows could not select a save path. {error}"))
+    pick().map_err(|error| format!("Windows could not open the location picker. {error}"))
+}
+
+#[tauri::command]
+pub async fn choose_export_folder(
+    window: WebviewWindow,
+    initial: String,
+) -> Result<Option<PathBuf>, String> {
+    let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    std::thread::Builder::new()
+        .name("qapture-folder-dialog".into())
+        .spawn(move || {
+            with_dialog_thread(|| unsafe {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                dialog.SetOptions(
+                    dialog.GetOptions()?
+                        | FOS_PICKFOLDERS
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_PATHMUSTEXIST,
+                )?;
+                dialog.SetTitle(PCWSTR(wide("Select export folder").as_ptr()))?;
+                show_dialog(&dialog, owner, &initial)
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .join()
+        .map_err(|_| "Windows folder dialog stopped unexpectedly.")?
 }
 
 fn pick_path(
@@ -176,10 +215,24 @@ fn pick_path(
         }])?;
         dialog.SetDefaultExtension(PCWSTR(extension.as_ptr()))?;
         dialog.SetFileName(PCWSTR(suggested.as_ptr()))?;
-        if !preferences.directory.is_empty() {
-            let directory = wide(&preferences.directory);
-            let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(directory.as_ptr()), None)?;
-            dialog.SetFolder(&folder)?;
+        show_dialog(&dialog, owner, &preferences.directory)
+    }
+}
+
+fn show_dialog(
+    dialog: &IFileDialog,
+    owner: isize,
+    initial: &str,
+) -> windows::core::Result<Option<PathBuf>> {
+    unsafe {
+        // Windows can still offer another location after a drive is removed or a folder renamed.
+        if !initial.is_empty()
+            && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                PCWSTR(wide(initial).as_ptr()),
+                None,
+            )
+        {
+            let _ = dialog.SetFolder(&folder);
         }
         match dialog.Show(Some(HWND(owner as _))) {
             Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
@@ -192,5 +245,28 @@ fn pick_path(
         let path = PathBuf::from(OsString::from_wide(location.as_wide()));
         CoTaskMemFree(Some(location.0.cast()));
         Ok(Some(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_overwrite_preserves_original_and_allows_retry() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("original.png");
+        fs::write(&path, b"original").unwrap();
+        let failed = write_image(&path, true, |file| {
+            file.write_all(b"incomplete")?;
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        assert!(write_image(&path, false, |file| file.write_all(b"collision")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        write_image(&path, true, |file| file.write_all(b"replacement")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
     }
 }
